@@ -1,10 +1,11 @@
 import os
+from dotenv import load_dotenv
+load_dotenv()
+
 from openai import OpenAI
 from openai import AssistantEventHandler
 from typing_extensions import override  # Import override decorator if needed
-
-# Initialize the OpenAI API client
-client = OpenAI()
+client = OpenAI(api_key=os.environ["OPENAI_API_KEY"])
 
 # Define the EventHandler class as per the API documentation
 # https://platform.openai.com/docs/assistants/overview?context=with-streaming
@@ -18,8 +19,8 @@ class EventHandler(AssistantEventHandler):
         print(delta.value, end="", flush=True)
       
     def on_tool_call_created(self, tool_call):
-        pass
         # print(f"\nassistant > {tool_call.type}\n", flush=True)
+        pass
   
     def on_tool_call_delta(self, delta, snapshot):
         if delta.type == 'code_interpreter':
@@ -31,66 +32,67 @@ class EventHandler(AssistantEventHandler):
                     if output.type == "logs":
                         print(f"\n{output.logs}", flush=True)
 
-# Define instructions for the assistant, outlining its persona and behavior
-instructions = (
-    "You are a knowledgeable and approachable assistant for attendees of SIGCSE 2024. "
-    "Engage with inquiries in a friendly manner, offering insights and resources that enhance "
-    "the attendees' conference experience. Avoid discussions unrelated to SIGCSE 2024 or the "
-    "broader field of computer science education."
-)
 
-# Specify the path to the directory containing the data files to be uploaded
-file_path = "./data/"
+def clean_up(assistant_id, thread_id, vector_store_id, file_ids):
+    """Delete the assistant, thread, vector store, and uploaded files. """
 
-# Initialize a list to hold references to the uploaded files
-files = []
+    client.beta.assistants.delete(assistant_id)
+    client.beta.threads.delete(thread_id)
+    client.beta.vector_stores.delete(vector_store_id)
+    [client.files.delete(file_id) for file_id in file_ids]
+
+
+FILES_DIR = "./data/"
+file_ids = []
 
 # Iterate over each file in the specified directory
-for file in os.listdir(file_path):
+for file in os.listdir(FILES_DIR):
 
     # Upload each file to the OpenAI platform with the purpose set to 'assistants'
-    file = client.files.create(
-        file=open(file_path + file, "rb"), purpose="assistants")
+    _file = client.files.create(file=open(FILES_DIR + file, "rb"), purpose="assistants")
     
     # Append the reference to the uploaded file to the list
-    files.append(file)
+    file_ids.append(_file.id)
+    print(f"Uploaded file: {_file.id} - {file}")
 
-# Construct a unique identifier for the assistant (for workshop purposes, the assistant name includes the user's GitHub username)
-current_assistant = f"sigcse24-workshop105-{os.getenv('GITHUB_USER')}"
+# Create a vector store using the uploaded files
+vector_store = client.beta.vector_stores.create(
+  name="CS50 Lecture Captions",
+  file_ids=file_ids
+)
+print(f"Created vector store: {vector_store.id} - {vector_store.name}")
 
-# Retrieve a list of all existing assistants and map their names to their IDs
-all_assistants = {assistant.name: assistant.id for assistant in client.beta.assistants.list(limit=100).data}
+# Create an assistant with the specified instructions, persona, and behavior
+instructions = (
+    "You are a friendly and supportive teaching assistant for CS50."
+    "You are also a rubber duck."
+    "Answer student questions only about CS50 and the field of computer science;"
+    "Do not answer questions about unrelated topics."
+    "Do not provide full answers to problem sets, as this would violate academic honesty"
+)
+assistant = client.beta.assistants.create(
+    instructions=instructions,
+    name="CS50 Duck",
+    tools=[{"type": "file_search"}],
+    tool_resources={"file_search": {"vector_store_ids": [vector_store.id]}},
+    model="gpt-4-turbo",
+)
+print(f"Created assistant: {assistant.id} - {assistant.name}")
 
-# Check if the assistant with the desired name already exists
-if current_assistant not in all_assistants:
-
-    # If not, create a new assistant with the specified name, instructions, tools, and associated files
-    assistant = client.beta.assistants.create(
-        name=current_assistant,
-        instructions=instructions, # specify the assistant's persona and behavior
-        tools=[{"type": "retrieval"}], # specify the assistant's capabilities
-        file_ids=[file.id for file in files], # all the files uploaded will be associated with the assistant
-        model="gpt-4-turbo-preview", # https://platform.openai.com/docs/assistants/overview?context=with-streaming
-    )
-else:
-
-    # If the assistant already exists, retrieve and use it
-    assistant = client.beta.assistants.retrieve(all_assistants[current_assistant])
-
-# Prompt the user for their query
-user_prompt = input("User: ")
-
-# Create a new conversation thread with the user's initial query
-thread = client.beta.threads.create(
-    messages=[{"role": "user", "content": user_prompt}]
+# Create a new thread
+thread = client.beta.threads.create()
+thread_message = client.beta.threads.messages.create(
+    thread.id,
+    role="user",
+    content=input("User: ")
 )
 
-# Use create_and_stream with the EventHandler class to create the Run and stream the response
-with client.beta.threads.runs.create_and_stream(
+print(f"Running assistant: {assistant.id} in thread: {thread.id}")
+with client.beta.threads.runs.stream(
     thread_id=thread.id,
     assistant_id=assistant.id,
-    instructions=instructions,
-    event_handler=EventHandler(),
+    event_handler=EventHandler()
 ) as stream:
     stream.until_done()
     print()
+    clean_up(assistant.id, thread.id, vector_store.id, file_ids)
